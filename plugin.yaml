@@ -1,0 +1,72 @@
+name: hermes-pii
+version: 0.6.0.dev1
+description: "Offline Presidio PII redaction (incl. Australian identifiers and addresses) for cloud-bound LLM requests. Fail-closed: on detector errors text is withheld and known-cloud turns are blocked. On cloud routes the USER PROFILE block is removed from the system prompt, known profile text is withheld everywhere, the MEMORY block is pattern-redacted and memory tool results are withheld. On all routes, memory writes holding card/bank/ID numbers, secrets or document content are blocked. Local endpoints pass through unchanged. Not an anonymity guarantee."
+provides_tools: []
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call
+provides_middleware:
+  - llm_request
+  - llm_execution
+requires_env: []
+config_schema:
+  language:
+    type: str
+    default: en
+    description: "Language supported by the installed local NLP model"
+  model_name:
+    type: str
+    default: en_core_web_sm
+    description: "Installed spaCy model or local directory; provision separately before enabling"
+  score_threshold:
+    type: float
+    default: 0.4
+    description: "Presidio confidence threshold between 0 and 1"
+  ner_entities:
+    type: list
+    default: ["PERSON"]
+    description: "spaCy NER entity types to redact: any of PERSON, LOCATION, ORGANIZATION"
+  local_hosts:
+    type: list
+    default: []
+    description: "Extra hostnames, IPs or CIDRs treated as local (no redaction) besides loopback"
+  redact_tool_outputs:
+    type: bool
+    default: true
+    description: "Also redact tool outputs on cloud routes"
+  strip_user_profile:
+    type: bool
+    default: true
+    description: "Cloud routes: remove the USER PROFILE block from the system prompt and withhold any USER.md entry text found elsewhere in the request"
+  guard_memory_writes:
+    type: bool
+    default: true
+    description: "All routes: block memory tool writes that contain card, bank-account, identity-document numbers, passwords/secrets, or document-like content"
+  guard_auxiliary_calls:
+    type: bool
+    default: true
+    description: "Guard Hermes auxiliary LLM calls (titles, compression, approval, vision, MCP, ...): local destinations pass unchanged; anything else gets images withheld and all text redacted with the same pipeline as the main cloud path (incl. the name second pass). If the guard cannot be installed, cloud turns are blocked"
+  aux_auto_model:
+    type: bool
+    default: true
+    description: "Auxiliary calls sent to the name-model server (name_llm_base_url, e.g. LM Studio on port 1235) use the model currently loaded there: the request's model is kept when it is loaded and suitable, otherwise replaced by the selected loaded model. Needs guard_auxiliary_calls. If nothing suitable is loaded the request is left unchanged (it stays local)"
+  name_second_pass:
+    type: bool
+    default: true
+    description: "Cloud routes: after the first pass, ask a LOCAL model for the person names still visible and mask them. Fail-closed: if the local model is down the text is withheld and cloud turns are blocked"
+  name_llm_base_url:
+    type: str
+    default: "http://localhost:1235/v1"
+    description: "OpenAI-compatible endpoint of the local name model; must be loopback or listed in local_hosts (anything else is refused)"
+  name_llm_model:
+    type: str
+    default: ""
+    description: "Empty or \"auto\" (default): use the model currently LOADED on the local LM Studio server (asked via /api/v0/models before use; loaded llm/vlm only, extension-pack and small-context models excluded; tie-break: Hermes main model, then largest context, then id). A model id pins that model instead. No suitable loaded model = fail-closed"
+  name_llm_timeout_s:
+    type: float
+    default: 120
+    description: "Per-request timeout in seconds for the local name model"
+  name_llm_max_chars:
+    type: int
+    default: 4000
+    description: "Maximum characters per second-pass request; longer texts are split on line boundaries"
