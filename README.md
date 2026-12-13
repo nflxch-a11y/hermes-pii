@@ -8,6 +8,9 @@ This is not an anonymity guarantee.
 ## About this fork
 
 This is a modified fork of [lukefx/hermes-pii](https://github.com/lukefx/hermes-pii) by Luca Simone (MIT).
+This version is specifically tuned for Australian PII: it adds dedicated recognizers for TFN, ABN,
+ACN, Medicare, BSB, AU bank accounts, driver licences, AU address formats and AU phone numbers,
+all covered by automated tests that pass against the real offline detector.
 Changes from the upstream version:
 
 - Rewritten to a fail-closed, cloud-only core: local routes pass through unchanged, cloud routes
@@ -172,6 +175,10 @@ multimodal content are not analysed. Use only synthetic data for development and
 Profile text is only caught when it is in the system-prompt block or matches `USER.md` verbatim
 (paraphrases are not caught). Memory edits made outside the `memory` tool (for example the
 host's own UI or a hand edit of `USER.md`/`MEMORY.md`) bypass the write guard.
+Identity-document formats from countries other than Australia are not specifically recognised:
+the Australian recognizers (TFN, ABN, ACN, Medicare, BSB, AU bank accounts, driver licences,
+AU addresses, AU phone numbers) cover AU-specific patterns only. Non-AU identifier formats
+are handled only by generic Presidio/spaCy recognizers and may be missed or misclassified.
 
 ## Verification
 
