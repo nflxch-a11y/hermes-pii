@@ -10,7 +10,7 @@ def setUpModule():
     global REDACTOR
     from hermes_pii.redactor import PresidioRedactor
     with patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")):
-        REDACTOR = PresidioRedactor("en", "en_core_web_sm", 0.4)
+        REDACTOR = PresidioRedactor("en", "en_core_web_sm", 0.4, name_second_pass=False)
 
 
 def redact(text):

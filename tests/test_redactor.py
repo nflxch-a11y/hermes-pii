@@ -13,7 +13,7 @@ class RedactorTests(unittest.TestCase):
         )
         from hermes_pii.redactor import PresidioRedactor
         with patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")):
-            redactor = PresidioRedactor()
+            redactor = PresidioRedactor(name_second_pass=False)
             result = redactor.redact("My name is John Smith, email john.smith@example.com.")
         self.assertNotIn("John Smith", result)
         self.assertNotIn("john.smith@example.com", result)
