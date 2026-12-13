@@ -240,9 +240,9 @@ class PersonTests(unittest.TestCase):
 
     def test_ner_entities_setting(self):
         from hermes_pii.redactor import PresidioRedactor
-        redactor = PresidioRedactor("en", "en_core_web_sm", 0.4, ner_entities=["PERSON", "LOCATION"])
+        redactor = PresidioRedactor("en", "en_core_web_sm", 0.4, ner_entities=["PERSON", "LOCATION"], name_second_pass=False)
         self.assertIn("<LOCATION>", redactor.redact("I moved to Melbourne in 2020."))
-        none = PresidioRedactor("en", "en_core_web_sm", 0.4, ner_entities=[])
+        none = PresidioRedactor("en", "en_core_web_sm", 0.4, ner_entities=[], name_second_pass=False)
         self.assertEqual(none.redact("My name is Jane Citizen."), "My name is Jane Citizen.")
 
 
@@ -252,13 +252,13 @@ class DeterminismAndChunking(unittest.TestCase):
 
     def test_redaction_is_deterministic(self):
         from hermes_pii.redactor import PresidioRedactor
-        other = PresidioRedactor("en", "en_core_web_sm", 0.4)
+        other = PresidioRedactor("en", "en_core_web_sm", 0.4, name_second_pass=False)
         outputs = {redact(self.SAMPLE) for _ in range(3)} | {other.redact(self.SAMPLE)}
         self.assertEqual(len(outputs), 1)
 
     def test_long_text_is_chunked_on_line_boundaries(self):
         from hermes_pii.redactor import PresidioRedactor
-        redactor = PresidioRedactor("en", "en_core_web_sm", 0.4, max_chunk_chars=300)
+        redactor = PresidioRedactor("en", "en_core_web_sm", 0.4, max_chunk_chars=300, name_second_pass=False)
         lines = [f"Row {i}: contact person{i}@example.com or 0412 345 678" for i in range(60)]
         text = "\n".join(lines) + "\n"
         result = redactor.redact(text)
@@ -269,7 +269,7 @@ class DeterminismAndChunking(unittest.TestCase):
 
     def test_single_line_longer_than_chunk_and_model_max_length(self):
         from hermes_pii.redactor import PresidioRedactor
-        redactor = PresidioRedactor("en", "en_core_web_sm", 0.4)
+        redactor = PresidioRedactor("en", "en_core_web_sm", 0.4, name_second_pass=False)
         redactor._nlp.max_length = 500
         text = " ".join(f"word{i} user{i}@example.com" for i in range(200))
         self.assertGreater(len(text), 2000)

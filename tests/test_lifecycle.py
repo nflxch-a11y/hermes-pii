@@ -8,7 +8,7 @@ from hermes_pii.plugin import PiiPlugin
 
 class LifecycleTests(unittest.TestCase):
     def test_hook_prepares_once_without_analyzing_user_text(self):
-        plugin = PiiPlugin()
+        plugin = PiiPlugin(name_second_pass=False)
         with patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")):
             with patch("hermes_pii.plugin.PiiPlugin._get_redactor", wraps=plugin._get_redactor) as prepare:
                 self.assertIsNone(plugin.pre_llm_call(user_message="Explain how Python works."))
@@ -26,7 +26,7 @@ class LifecycleTests(unittest.TestCase):
         from concurrent.futures import ThreadPoolExecutor
         from hermes_pii.redactor import PresidioRedactor
 
-        plugin = PiiPlugin()
+        plugin = PiiPlugin(name_second_pass=False)
         request = {"messages": [{"role": "user", "content": "Explain how Python works."}]}
         with patch("hermes_pii.redactor.PresidioRedactor", wraps=PresidioRedactor) as factory:
             with ThreadPoolExecutor(max_workers=4) as pool:
@@ -37,7 +37,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_transient_failure_preserves_text_and_next_call_recovers(self):
         text = "Email alice@example.com."
-        plugin = PiiPlugin()
+        plugin = PiiPlugin(name_second_pass=False)
         with patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")):
             detector = plugin._get_redactor()
             real_redact = detector.redact

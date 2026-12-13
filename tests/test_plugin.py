@@ -11,7 +11,8 @@ class PluginContext:
         self.middleware = {}
 
     def get_config(self, key, default=None):
-        return default
+        # First pass only: the name second pass needs a local model server (not available in CI).
+        return False if key == "name_second_pass" else default
 
     def register_hook(self, name, callback):
         self.hooks[name] = callback
@@ -25,7 +26,7 @@ class PluginTests(unittest.TestCase):
         from unittest.mock import patch
         from hermes_pii.plugin import PiiPlugin
 
-        plugin = PiiPlugin()
+        plugin = PiiPlugin(name_second_pass=False)
         text = "Contact private@example.com"
         request = {"messages": [{"role": "user", "content": text}]}
         with self.assertNoLogs("hermes_pii.plugin", level="DEBUG"):
@@ -47,7 +48,7 @@ class PluginTests(unittest.TestCase):
         message = {"role": "user", "content": [text, asset], "tool_calls": [{"id": "1", "function": function}]}
         metadata = Opaque()
         request = {"messages": [message], "metadata": metadata}
-        plugin = PiiPlugin()
+        plugin = PiiPlugin(name_second_pass=False)
         with patch.object(plugin, "_redact_text", side_effect=lambda value: value.replace("private@example.com", "<EMAIL_ADDRESS>")):
             result = plugin.llm_request(request)["request"]
         self.assertEqual(text["text"], "private@example.com")
@@ -110,7 +111,7 @@ class PluginTests(unittest.TestCase):
     def test_only_user_prompts_are_analyzed(self):
         from unittest.mock import patch
         from hermes_pii.plugin import PiiPlugin
-        plugin = PiiPlugin()
+        plugin = PiiPlugin(name_second_pass=False)
         text = "Contact private@example.com"
         # Changed: role "tool" and function_call_output are now analyzed too (R3), so they moved
         # from the excluded list to the analyzed list.
@@ -149,7 +150,7 @@ class PluginTests(unittest.TestCase):
         from hermes_pii.plugin import WITHHELD_MARKER, PiiPlugin
         text = "Contact test@example.com."
         request = {"messages": [{"role": "user", "content": text}]}
-        plugin = PiiPlugin(model_name="absent_model_for_offline_test")
+        plugin = PiiPlugin(model_name="absent_model_for_offline_test", name_second_pass=False)
         with patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")):
             with self.assertLogs("hermes_pii.plugin", level="WARNING") as logs:
                 for _ in range(2):
@@ -168,7 +169,8 @@ class PluginTests(unittest.TestCase):
     def test_missing_model_does_not_make_preparation_raise(self):
         from hermes_pii.plugin import PiiPlugin
         # Unknown route (no configuration available): preparation warns but does not block.
-        plugin = PiiPlugin(model_name="absent_model_for_offline_test", config_loader=lambda: None)
+        plugin = PiiPlugin(model_name="absent_model_for_offline_test", config_loader=lambda: None,
+                           name_second_pass=False)
         with self.assertLogs("hermes_pii.plugin", level="WARNING") as logs:
             self.assertIsNone(plugin.pre_llm_call(user_message="A harmless test prompt."))
         self.assertEqual(len(logs.output), 1)

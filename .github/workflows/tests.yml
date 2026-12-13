@@ -29,4 +29,4 @@ jobs:
       - name: Install English model
         run: uv pip install --python .venv/bin/python https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
       - name: Run tests
-        run: uv run --no-sync python -m unittest discover -s tests -v
+        run: uv run --no-sync python -m pytest -v

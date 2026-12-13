@@ -24,6 +24,8 @@ def make(factory=FakeRedactor, **kwargs):
         instances.append(instance)
         return instance
 
+    # First pass only unless a test opts in: the name second pass needs a local model server.
+    kwargs.setdefault("name_second_pass", False)
     plugin = PiiPlugin(redactor_factory=build, **kwargs)
     return plugin, instances
 
@@ -232,7 +234,7 @@ class FailClosedTests(unittest.TestCase):
         self.assertIn(WITHHELD_MARKER, text)
 
     def test_missing_model_withholds_text_and_never_raises(self):
-        plugin = PiiPlugin(model_name="absent_model_for_offline_test")
+        plugin = PiiPlugin(model_name="absent_model_for_offline_test", name_second_pass=False)
         with patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")):
             with self.assertLogs("hermes_pii", level="WARNING") as logs:
                 result = plugin.llm_request(request=chat_request(), **CLOUD)
