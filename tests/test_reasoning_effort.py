@@ -153,14 +153,14 @@ def test_every_call_logs_duration_and_effort_without_text(client, monkeypatch, c
     with caplog.at_level(logging.INFO, logger="hermes_pii.names_llm"):
         client.complete([{"role": "user", "content": secret}])                  # minimal accepted
         client.complete([{"role": "user", "content": secret}])                  # 400 -> default
-        client.complete([{"role": "user", "content": secret}], thinking=True)   # fallback attempt
+        client.complete([{"role": "user", "content": secret}], thinking=True)   # retry attempt
         with pytest.raises(LocalNameModelUnavailable):
             client.complete([{"role": "user", "content": secret}])
     lines = _calls(caplog)
     assert len(lines) == 4
     assert "effort=minimal" in lines[0] and "attempt=first" in lines[0] and "outcome=ok" in lines[0]
     assert "effort=default" in lines[1] and "attempt=first" in lines[1]
-    assert "effort=default" in lines[2] and "attempt=thinking-on" in lines[2]
+    assert "effort=low" in lines[2] and "attempt=retry" in lines[2]
     assert "outcome=timeout" in lines[3]
     assert all("seconds=" in line and "model=test-org/pinned" in line for line in lines)
     assert not any(secret in r.getMessage() for r in caplog.records)

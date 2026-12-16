@@ -13,12 +13,15 @@ model, or unparseable answer (after one bounded retry) raises :class:`LocalNameM
 The endpoint must be local (loopback or ``local_hosts``); this is checked at construction and
 again before every request. Nothing here logs or stores input text.
 """
+import concurrent.futures
+import hashlib
 import json
 import logging
 import re
 import socket
 import threading
 import time
+from collections import OrderedDict
 import urllib.error
 import urllib.request
 
@@ -42,10 +45,25 @@ DEFAULT_MAX_TOKENS = 6000
 # remembered per model for EFFORT_REJECT_TTL_S, then the field is tried again (a fixed server recovers).
 REASONING_EFFORT = "minimal"
 EFFORT_REJECT_TTL_S = 600.0
-# Thinking-off answers are short (live log: p99 350, max 553 output tokens), but a repetition runaway
-# burns the whole budget (~6000 tokens, ~17 s) before failing. The thinking-off attempt is therefore
-# capped; a truncated answer cannot parse and falls back to thinking ON with the full budget.
-FIRST_ATTEMPT_MAX_TOKENS = 1500
+# Bionic cannot switch thinking off for the name model (measured Dec 2026: "none" -> HTTP 400,
+# chat_template_kwargs.enable_thinking=false / thinking.type=disabled / reasoning.effort=none are accepted but the
+# model still reasons, some of them longer than "minimal"). "minimal" (served as "low") is the shortest there is.
+# Most answers need 100-700 tokens, but name-dense chunks (file lists, source code, contact tables) make the model
+# draft the whole answer in its reasoning first and need 1,600-2,300; a cap of 1500 cut those off after ~9 s and
+# the retry then cost another 9-17 s. The first attempt therefore gets a cap that covers them, with no
+# retry needed; a cap still bounds a repetition runaway.
+FIRST_ATTEMPT_MAX_TOKENS = 3000
+# Retry after an unusable first answer (truncated, not JSON): LOW effort (never the server default "high"), a
+# different seed (a deterministic repetition loop would otherwise repeat itself) and a bounded budget. One retry
+# only; if it is unusable too the text is withheld (fail-closed).
+RETRY_REASONING_EFFORT = "low"
+RETRY_MAX_TOKENS = 3000
+# Chunks of ONE text sent to the local server at the same time (Bionic serves them in parallel: 4 chunks 17 s ->
+# 9 s). Any failing chunk still withholds the whole text.
+NAME_PASS_PARALLEL = 3
+# Bounded in-memory cache of model answers per chunk (key: SHA-256 of prompt + chunk; value: the parsed name
+# lists). Never written to disk, never keyed by plain text, cleared when the loaded model changes.
+ANSWER_CACHE_ENTRIES = 4096
 DEFAULT_QUERY_TIMEOUT_S = 2.0
 # Loaded-model list reuse window. Long enough that one request with many text fields (each field may
 # make a second-pass call) does not query the server once per field; short enough that a model
@@ -298,30 +316,35 @@ class LocalNameClient:
         if not is_local_base_url(self.base_url, self.local_hosts):
             raise LocalNameModelUnavailable("not_local")
 
-    def _post_completion(self, model, body, full_max_tokens=None):
-        """Low-thinking POST (``reasoning_effort``); on HTTP 400 retry ONCE without it (warning logged,
+    def _reject_key(self, model, effort):
+        return model if effort == REASONING_EFFORT else (model, effort)
+
+    def _post_completion(self, model, body, effort, full_max_tokens=None):
+        """Low-thinking POST (``reasoning_effort=effort``); on HTTP 400 retry ONCE without it (warning logged,
         model remembered for EFFORT_REJECT_TTL_S so later calls skip the field, then it is tried again).
         The no-effort retry runs with thinking at the model default, so it gets the full token budget.
-        Any other failure, or a second failure, raises. Never loops."""
+        Any other failure, or a second failure, raises. Never loops. Returns ``(response, effort_sent)``
+        (``effort_sent`` None = field omitted)."""
         full = int(full_max_tokens or body["max_tokens"])
-        deadline = self._effort_rejected.get(model)
+        key = self._reject_key(model, effort)
+        deadline = self._effort_rejected.get(key)
         if deadline is not None:
             if self._clock() < deadline:
                 self.last_effort = None
-                return self._request("/chat/completions", dict(body, max_tokens=full))
-            del self._effort_rejected[model]  # remembered rejection expired: try the field again
+                return self._request("/chat/completions", dict(body, max_tokens=full)), None
+            self._effort_rejected.pop(key, None)  # remembered rejection expired: try the field again
         try:
-            self.last_effort = REASONING_EFFORT
-            return self._request("/chat/completions", dict(body, reasoning_effort=REASONING_EFFORT))
+            self.last_effort = effort
+            return self._request("/chat/completions", dict(body, reasoning_effort=effort)), effort
         except LocalNameModelUnavailable as error:
             if error.reason != "http_error" or getattr(error.__cause__, "code", None) != 400:
                 raise
         logger.warning("hermes-pii: local name model rejected reasoning_effort=%r (HTTP 400); "
-                       "retrying once without it", REASONING_EFFORT)
+                       "retrying once without it", effort)
         self.last_effort = None
         out = self._request("/chat/completions", dict(body, max_tokens=full))
-        self._effort_rejected[model] = self._clock() + EFFORT_REJECT_TTL_S
-        return out
+        self._effort_rejected[key] = self._clock() + EFFORT_REJECT_TTL_S
+        return out, None
 
     def _request(self, path, body=None, timeout=None):
         self._check_local()  # before every call
@@ -340,30 +363,33 @@ class LocalNameClient:
         """Return ``(content, usage, finish_reason)``.
 
         ``thinking=False`` (first attempt): ``reasoning_effort=REASONING_EFFORT`` and at most
-        ``FIRST_ATTEMPT_MAX_TOKENS`` output tokens. ``thinking=True`` (fallback): no reasoning field
-        (the model's default, thinking on) and the full ``max_tokens`` budget."""
+        ``FIRST_ATTEMPT_MAX_TOKENS`` output tokens. ``thinking=True`` (the single retry after an unusable
+        answer; the name is kept for older callers): ``reasoning_effort=RETRY_REASONING_EFFORT``, seed + 1 and
+        at most ``RETRY_MAX_TOKENS``. Neither attempt ever uses the server's default (high) effort unless the
+        server rejected the field (HTTP 400), in which case the budget is the full ``max_tokens``."""
         self._check_local()
         model = self.current_model()
         self.last_model = model
         full = int(max_tokens or self.max_tokens)
+        retry = bool(thinking)
+        effort = RETRY_REASONING_EFFORT if retry else REASONING_EFFORT
+        cap = RETRY_MAX_TOKENS if retry else FIRST_ATTEMPT_MAX_TOKENS
         body = {
-            "model": model, "messages": messages, "temperature": 0, "top_p": 1, "seed": self.seed,
-            "max_tokens": full if thinking else min(FIRST_ATTEMPT_MAX_TOKENS, full), "stream": False,
+            "model": model, "messages": messages, "temperature": 0, "top_p": 1,
+            "seed": self.seed + 1 if retry else self.seed,
+            "max_tokens": min(cap, full), "stream": False,
             "response_format": {"type": "json_schema",
                                 "json_schema": {"name": "names", "strict": True, "schema": SCHEMA}},
         }
         started = time.perf_counter()
+        sent = effort
         try:
-            if thinking:
-                self.last_effort = None
-                out = self._request("/chat/completions", body)
-            else:
-                out = self._post_completion(model, body, full_max_tokens=full)
+            out, sent = self._post_completion(model, body, effort, full_max_tokens=full)
             choice = out["choices"][0]
-            self._log_call(model, started, thinking, "ok", choice.get("finish_reason"), out.get("usage"))
+            self._log_call(model, started, retry, "ok", choice.get("finish_reason"), out.get("usage"), sent)
             return choice["message"].get("content") or "", out.get("usage") or {}, choice.get("finish_reason")
         except LocalNameModelUnavailable as error:
-            self._log_call(model, started, thinking, error.reason)
+            self._log_call(model, started, retry, error.reason, effort=sent)
             if self.auto:
                 self.selector.invalidate()  # the next request asks the server again
             raise
@@ -372,14 +398,13 @@ class LocalNameClient:
                 self.selector.invalidate()
             raise LocalNameModelUnavailable("bad_output") from error
 
-    def _log_call(self, model, started, thinking, outcome, finish=None, usage=None):
+    def _log_call(self, model, started, retry, outcome, finish=None, usage=None, effort=None):
         """One INFO line per name-model call: timing and thinking settings only, never any text."""
         details = (usage or {}).get("completion_tokens_details") if isinstance(usage, dict) else None
         reasoning_tokens = (details or {}).get("reasoning_tokens") if isinstance(details, dict) else None
         logger.info("hermes-pii: name model call model=%s outcome=%s seconds=%.2f effort=%s attempt=%s "
                     "finish=%s reasoning_tokens=%s", model, outcome, time.perf_counter() - started,
-                    self.last_effort or "default", "thinking-on" if thinking else "first", finish,
-                    reasoning_tokens)
+                    effort or "default", "retry" if retry else "first", finish, reasoning_tokens)
 
     def health(self, timeout_s=2.0):
         """None when a suitable model is loaded (auto) or the pinned model is available; else a reason
@@ -503,13 +528,19 @@ def _standalone(text, start, end):
 class NameSecondPass:
     """Chunk, ask the local model, validate, and mask person names."""
 
-    def __init__(self, client, max_chars=DEFAULT_MAX_CHARS, retries=1):
+    def __init__(self, client, max_chars=DEFAULT_MAX_CHARS, retries=1, parallel=NAME_PASS_PARALLEL,
+                 cache_entries=ANSWER_CACHE_ENTRIES):
         self.client = client
         self.max_chars = max(500, int(max_chars or DEFAULT_MAX_CHARS))
         self.retries = max(0, int(retries))
+        self.parallel = max(1, int(parallel or 1))
+        self.cache_entries = max(0, int(cache_entries))
         self.stats = {"calls": 0, "chunks_skipped": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "reasoning_tokens": 0, "seconds": 0.0, "retries": 0,
-                      "thinking_fallbacks": 0, "thinking_fallbacks_ok": 0}
+                      "thinking_fallbacks": 0, "thinking_fallbacks_ok": 0, "cache_hits": 0, "cache_misses": 0}
+        self._lock = threading.Lock()
+        self._answers = OrderedDict()   # SHA-256(prompt + chunk) -> parsed answer; memory only
+        self._answers_model = None
 
     def chunks(self, text):
         """Line-aligned chunks of at most ``max_chars`` (a longer single line is split hard)."""
@@ -533,11 +564,47 @@ class NameSecondPass:
     def may_contain_name(chunk):
         return bool(_ALPHA_RE.search(_PLACEHOLDER_RE.sub(" ", chunk)))
 
+    # ---- per-chunk answer cache (memory only, hashed keys, successful answers only)
+    @staticmethod
+    def _answer_key(chunk):
+        digest = hashlib.sha256()
+        digest.update(SYSTEM_PROMPT.encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(chunk.encode("utf-8", "surrogatepass"))
+        return digest.hexdigest()
+
+    def _model_changed(self):
+        """Drop every cached answer when the model that produced them is no longer the one in use."""
+        model = getattr(self.client, "last_model", None)
+        with self._lock:
+            if model and self._answers_model and model != self._answers_model:
+                self._answers.clear()
+            if model:
+                self._answers_model = model
+
+    def _cache_get(self, key):
+        with self._lock:
+            value = self._answers.get(key)
+            if value is not None:
+                self._answers.move_to_end(key)
+                self.stats["cache_hits"] += 1
+            return value
+
+    def _cache_put(self, key, answer):
+        if self.cache_entries <= 0:
+            return
+        with self._lock:
+            self._answers[key] = {kind: list(values) for kind, values in answer.items()}
+            self._answers.move_to_end(key)
+            while len(self._answers) > self.cache_entries:
+                self._answers.popitem(last=False)
+
     def _ask(self, chunk):
-        """At most ``1 + retries`` (default 2) attempts: the first with thinking off (capped budget),
-        every retry with thinking on (full budget). A retry that still does not parse raises
-        ``bad_output`` (fail-closed). The 400 fallback inside ``complete`` adds at most one HTTP call
-        to the first attempt only, so the default worst case is 3 model calls per chunk."""
+        """At most ``1 + retries`` (default 2) attempts: the first with ``minimal`` effort and the first-attempt
+        budget, every retry with ``low`` effort, another seed and the retry budget. A retry that still does not
+        parse raises ``bad_output`` (fail-closed). The 400 fallback inside ``complete`` adds at most one HTTP
+        call to an attempt, so the default worst case is 4 model calls per chunk (2 in practice: a server that
+        rejects the effort field is remembered)."""
         messages = [{"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": "TEXT:\n<<<\n" + chunk + "\n>>>"}]
         max_tokens = getattr(self.client, "max_tokens", DEFAULT_MAX_TOKENS)
@@ -547,40 +614,91 @@ class NameSecondPass:
                 content, usage, finish = self.client.complete(messages, max_tokens=max_tokens)
             else:
                 content, usage, finish = self.client.complete(messages, max_tokens=max_tokens, thinking=True)
-            self.stats["calls"] += 1
-            self.stats["seconds"] += time.perf_counter() - started
-            if isinstance(usage, dict):
-                self.stats["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
-                self.stats["completion_tokens"] += int(usage.get("completion_tokens") or 0)
-                details = usage.get("completion_tokens_details") or {}
-                self.stats["reasoning_tokens"] += int(details.get("reasoning_tokens") or 0)
+            elapsed = time.perf_counter() - started
+            with self._lock:
+                self.stats["calls"] += 1
+                self.stats["seconds"] += elapsed
+                if isinstance(usage, dict):
+                    self.stats["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+                    self.stats["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+                    details = usage.get("completion_tokens_details") or {}
+                    self.stats["reasoning_tokens"] += int(details.get("reasoning_tokens") or 0)
             try:
                 result = parse_answer(content)
             except (ValueError, TypeError):
                 if attempt < self.retries:
-                    self.stats["retries"] += 1
-                    self.stats["thinking_fallbacks"] += 1
-                    logger.warning("hermes-pii: name pass answer unusable with thinking off (finish=%s); "
-                                   "retrying once with thinking on", finish)
+                    with self._lock:
+                        self.stats["retries"] += 1
+                        self.stats["thinking_fallbacks"] += 1
+                    logger.warning("hermes-pii: name pass answer unusable (finish=%s); retrying once with "
+                                   "low effort", finish)
                     continue
                 if attempt > 0:
-                    logger.warning("hermes-pii: name pass thinking-on fallback also unusable (finish=%s); "
-                                   "failing closed", finish)
+                    logger.warning("hermes-pii: name pass retry also unusable (finish=%s); failing closed", finish)
                 raise LocalNameModelUnavailable("bad_output") from None
             if attempt > 0:
-                self.stats["thinking_fallbacks_ok"] += 1
-                logger.info("hermes-pii: name pass thinking-on fallback succeeded")
+                with self._lock:
+                    self.stats["thinking_fallbacks_ok"] += 1
+                logger.info("hermes-pii: name pass retry succeeded")
             return result
         raise LocalNameModelUnavailable("bad_output")
+
+    def _answer(self, chunk, abort=None):
+        """The model's answer for one chunk: from the cache, else asked (and cached when usable)."""
+        key = self._answer_key(chunk)
+        cached = self._cache_get(key)
+        if cached is not None:
+            return cached
+        if abort is not None and abort.is_set():
+            raise LocalNameModelUnavailable("bad_output")  # another chunk already failed: the text is withheld
+        with self._lock:
+            self.stats["cache_misses"] += 1
+        answer = self._ask(chunk)
+        self._model_changed()
+        self._cache_put(key, answer)
+        return answer
+
+    def _answers_for(self, chunks):
+        """Answers for distinct chunks, in order. Up to ``parallel`` uncached chunks are asked at once; the first
+        failure (in chunk order) is raised and nothing further is started."""
+        self._model_changed()
+        if len(chunks) <= 1 or self.parallel <= 1:
+            return [self._answer(chunk) for chunk in chunks]
+        abort = threading.Event()
+
+        def work(chunk):
+            try:
+                return self._answer(chunk, abort)
+            except BaseException:
+                abort.set()
+                raise
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(self.parallel, len(chunks))) as pool:
+            futures = [pool.submit(work, chunk) for chunk in chunks]
+            results, error = [], None
+            for future in futures:
+                try:
+                    results.append(future.result())
+                except BaseException as exc:  # keep the first failure in chunk order
+                    if error is None:
+                        error = exc
+            if error is not None:
+                raise error
+            return results
 
     def find(self, text):
         """Return ``(persons, protected_strings)`` for the whole text."""
         persons, protected = [], []
+        todo = []
         for chunk in self.chunks(text):
             if not self.may_contain_name(chunk):
                 self.stats["chunks_skipped"] += 1
                 continue
-            answer = self._ask(chunk)
+            todo.append(chunk)
+        distinct = list(dict.fromkeys(todo))  # the same chunk twice in one text is asked once
+        answers = dict(zip(distinct, self._answers_for(distinct)))
+        for chunk in todo:
+            answer = answers[chunk]
             for kind in KINDS:
                 for raw in answer[kind]:
                     value = _clean(raw)

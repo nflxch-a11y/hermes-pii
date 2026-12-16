@@ -1,9 +1,9 @@
-"""Thinking-off first attempt with a capped budget; on an unusable answer ONE retry with thinking on.
+"""Lowest-thinking first attempt with a capped budget; on an unusable answer ONE retry at low effort.
 
 Call accounting (default retries=1), per chunk:
-  attempt 1: reasoning_effort=minimal, max_tokens=FIRST_ATTEMPT_MAX_TOKENS
+  attempt 1: reasoning_effort=minimal, max_tokens=FIRST_ATTEMPT_MAX_TOKENS (3000), seed
              [+ at most one no-effort POST if the server answers HTTP 400]
-  attempt 2: thinking on (no reasoning field), full max_tokens
+  attempt 2: reasoning_effort=low, max_tokens=RETRY_MAX_TOKENS (3000), seed + 1 (never the server default "high")
   -> worst case 3 POSTs; if attempt 2 does not parse: bad_output (fail-closed).
 """
 import io
@@ -77,19 +77,20 @@ def test_first_attempt_capped_and_thinking_off(sp_and_http):
     assert sp.stats["thinking_fallbacks"] == 0
 
 
-def test_runaway_falls_back_to_thinking_on_full_budget(sp_and_http, caplog):
+def test_runaway_retries_once_at_low_effort_with_bounded_budget(sp_and_http, caplog):
     sp, fake = sp_and_http([_resp(RUNAWAY, "length"), _ok(person=["Marisol Achterberg"])])
     with caplog.at_level(logging.INFO, logger="hermes_pii.names_llm"):
         out = sp.apply(TEXT)
     assert "Marisol Achterberg" not in out and "<PERSON>" in out
     assert len(fake.bodies) == 2
-    assert "reasoning_effort" not in fake.bodies[1]
-    assert fake.bodies[1]["max_tokens"] == names_llm.DEFAULT_MAX_TOKENS
+    assert fake.bodies[1]["reasoning_effort"] == "low" == names_llm.RETRY_REASONING_EFFORT
+    assert fake.bodies[1]["max_tokens"] == names_llm.RETRY_MAX_TOKENS <= 3000
+    assert fake.bodies[1]["seed"] == fake.bodies[0]["seed"] + 1
     assert fake.bodies[1]["temperature"] == 0 and fake.bodies[1]["response_format"]["json_schema"]["strict"]
     assert sp.stats["thinking_fallbacks"] == 1 and sp.stats["thinking_fallbacks_ok"] == 1
     msgs = [r.getMessage() for r in caplog.records]
-    assert any("retrying once with thinking on" in m for m in msgs)
-    assert any("fallback succeeded" in m for m in msgs)
+    assert any("retrying once with low effort" in m for m in msgs)
+    assert any("retry succeeded" in m for m in msgs)
 
 
 def test_fallback_also_unusable_fails_closed(sp_and_http, caplog):
@@ -110,9 +111,10 @@ def test_worst_case_is_three_posts_per_chunk(sp_and_http):
         sp.apply(TEXT)
     assert len(fake.bodies) == 3
     assert fake.bodies[0]["reasoning_effort"] == "minimal" and fake.bodies[0]["max_tokens"] == FIRST_ATTEMPT_MAX_TOKENS
-    # once the model rejected the field, thinking cannot be turned off: no-effort calls get the full budget
-    for body in fake.bodies[1:]:
-        assert "reasoning_effort" not in body and body["max_tokens"] == names_llm.DEFAULT_MAX_TOKENS
+    # the server rejected the field: the no-effort POST runs at the server default and gets the full budget
+    assert "reasoning_effort" not in fake.bodies[1] and fake.bodies[1]["max_tokens"] == names_llm.DEFAULT_MAX_TOKENS
+    # the retry asks for low effort (a different field value, so it is tried on its own) with the retry budget
+    assert fake.bodies[2]["reasoning_effort"] == "low" and fake.bodies[2]["max_tokens"] == names_llm.RETRY_MAX_TOKENS
 
 
 def test_after_400_later_chunks_use_two_posts_at_most(sp_and_http):
@@ -120,7 +122,7 @@ def test_after_400_later_chunks_use_two_posts_at_most(sp_and_http):
     sp.apply(TEXT)
     assert len(fake.bodies) == 2
     with pytest.raises(LocalNameModelUnavailable):
-        sp.apply(TEXT)
+        sp.apply(TEXT + " again")  # a different text: the first one is answered from the chunk cache
     assert len(fake.bodies) == 4
 
 
