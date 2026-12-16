@@ -33,6 +33,40 @@ Known limitations include: images and other multimodal content are not analysed 
 is not a guarantee), auxiliary calls outside the guarded seams are not covered, and profile text
 is only caught by exact match. See [Known gaps](#known-gaps) below.
 
+## What this version changes: name second pass speed fix (Dec 2026)
+
+Cloud replies were slow because name-dense text (file listings, source code, contact tables)
+made the local name model use up its first 1500-token limit (about 9 s wasted) and then retry with
+the server's default "high" reasoning effort and 6000 tokens (another 9–17 s). This version changes only how the
+name second pass calls the local model; detection rules and masking are unchanged.
+
+- **First attempt:** `reasoning_effort` `minimal` with `max_tokens` 3000
+  (`FIRST_ATTEMPT_MAX_TOKENS`). On the tested local server, thinking cannot be switched off
+  entirely, so `minimal` is the shortest setting that works.
+- **One retry only:** on an unusable answer (truncated or not JSON), one retry at `low` effort,
+  seed + 1, 3000 tokens (`RETRY_MAX_TOKENS`). No more fallback to the server default
+  `high`/6000.
+- **In-memory cache:** per-chunk answers are cached in memory only (`ANSWER_CACHE_ENTRIES` =
+  4096, oldest dropped first). The key is a SHA-256 hash of prompt + chunk; the value is the
+  model's parsed name lists for that chunk (so it does hold the names found, in memory). The chunk
+  text itself is not stored, nothing is written to disk, only successful answers are kept, and
+  the cache is cleared when the loaded model changes. Masking still runs on every use, so output is identical to an
+  uncached run.
+- **Parallel chunks:** up to 3 uncached chunks of one text are sent at the same time
+  (`NAME_PASS_PARALLEL`).
+- **Still fail-closed:** if the retry is also unusable, or on timeout, HTTP error or bad JSON,
+  the whole text is withheld from the cloud model.
+
+Details, measurements and benchmark scripts: [docs/name_pass_speed.md](docs/name_pass_speed.md).
+
+**Known limitations of this version (not fixed):**
+
+- **Chinese names are not masked.** In a test with invented names, names written in Chinese
+  characters reached the cloud model unchanged. Phone numbers in the same text were still masked.
+- **Names inside file names in a file listing are not masked** (for example
+  `Invoice_Priya_Ramanathan_3.pdf` in an `ls -l` output). This was already the case before the
+  speed fix.
+
 ## Installation
 
 Install the default English model, `en_core_web_sm` 3.8.0, separately in the
@@ -179,6 +213,8 @@ Identity-document formats from countries other than Australia are not specifical
 the Australian recognizers (TFN, ABN, ACN, Medicare, BSB, AU bank accounts, driver licences,
 AU addresses, AU phone numbers) cover AU-specific patterns only. Non-AU identifier formats
 are handled only by generic Presidio/spaCy recognizers and may be missed or misclassified.
+Person names written in Chinese characters are not masked, and names inside file names in a
+file listing are not masked (see the speed-fix section above).
 
 ## Verification
 
