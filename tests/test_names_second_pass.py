@@ -35,8 +35,9 @@ class FakeNameClient:
         self.prompts = []
         self.max_tokens = 1000
 
-    def complete(self, messages, max_tokens=None):
+    def complete(self, messages, max_tokens=None, thinking=False):
         self.prompts.append(messages[-1]["content"])
+        self.thinking = getattr(self, "thinking", []) + [thinking]
         if self.error is not None:
             raise self.error
         content = self.answers[min(len(self.prompts) - 1, len(self.answers) - 1)]

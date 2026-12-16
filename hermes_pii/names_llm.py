@@ -38,6 +38,10 @@ DEFAULT_MAX_TOKENS = 6000
 # before answering, with the same recall on the eval sets. LM Studio accepts "none"; "off" is HTTP 400.
 # A server/model that rejects the field (HTTP 400) gets ONE retry without it, remembered per model.
 REASONING_EFFORT = "none"
+# Thinking-off answers are short (live log: p99 350, max 553 output tokens), but a repetition runaway
+# burns the whole budget (~6000 tokens, ~17 s) before failing. The thinking-off attempt is therefore
+# capped; a truncated answer cannot parse and falls back to thinking ON with the full budget.
+FIRST_ATTEMPT_MAX_TOKENS = 1500
 DEFAULT_QUERY_TIMEOUT_S = 2.0
 # Loaded-model list reuse window. Long enough that one request with many text fields (each field may
 # make a second-pass call) does not query the server once per field; short enough that a model
@@ -288,11 +292,13 @@ class LocalNameClient:
         if not is_local_base_url(self.base_url, self.local_hosts):
             raise LocalNameModelUnavailable("not_local")
 
-    def _post_completion(self, model, body):
-        """POST with ``reasoning_effort``; on HTTP 400 retry ONCE without it (warning logged, model
-        remembered so later calls skip the field). Any other failure, or a second failure, raises."""
+    def _post_completion(self, model, body, full_max_tokens=None):
+        """Thinking-off POST (``reasoning_effort``); on HTTP 400 retry ONCE without it (warning logged,
+        model remembered so later calls skip the field). The no-effort retry runs with thinking on, so
+        it gets the full token budget. Any other failure, or a second failure, raises. Never loops."""
+        full = int(full_max_tokens or body["max_tokens"])
         if model in self._effort_rejected:
-            return self._request("/chat/completions", body)
+            return self._request("/chat/completions", dict(body, max_tokens=full))
         try:
             return self._request("/chat/completions", dict(body, reasoning_effort=REASONING_EFFORT))
         except LocalNameModelUnavailable as error:
@@ -300,7 +306,7 @@ class LocalNameClient:
                 raise
         logger.warning("hermes-pii: local name model rejected reasoning_effort=%r (HTTP 400); "
                        "retrying once without it", REASONING_EFFORT)
-        out = self._request("/chat/completions", body)
+        out = self._request("/chat/completions", dict(body, max_tokens=full))
         self._effort_rejected.add(model)
         return out
 
@@ -317,19 +323,27 @@ class LocalNameClient:
         self.selector.local_hosts = self.local_hosts
         return self.selector.select(fresh=fresh, timeout_s=timeout_s)
 
-    def complete(self, messages, max_tokens=None):
-        """Return ``(content, usage, finish_reason)``."""
+    def complete(self, messages, max_tokens=None, thinking=False):
+        """Return ``(content, usage, finish_reason)``.
+
+        ``thinking=False`` (first attempt): ``reasoning_effort="none"`` and at most
+        ``FIRST_ATTEMPT_MAX_TOKENS`` output tokens. ``thinking=True`` (fallback): no reasoning field
+        (the model's default, thinking on) and the full ``max_tokens`` budget."""
         self._check_local()
         model = self.current_model()
         self.last_model = model
+        full = int(max_tokens or self.max_tokens)
         body = {
             "model": model, "messages": messages, "temperature": 0, "top_p": 1, "seed": self.seed,
-            "max_tokens": int(max_tokens or self.max_tokens), "stream": False,
+            "max_tokens": full if thinking else min(FIRST_ATTEMPT_MAX_TOKENS, full), "stream": False,
             "response_format": {"type": "json_schema",
                                 "json_schema": {"name": "names", "strict": True, "schema": SCHEMA}},
         }
         try:
-            out = self._post_completion(model, body)
+            if thinking:
+                out = self._request("/chat/completions", body)
+            else:
+                out = self._post_completion(model, body, full_max_tokens=full)
             choice = out["choices"][0]
             return choice["message"].get("content") or "", out.get("usage") or {}, choice.get("finish_reason")
         except LocalNameModelUnavailable:
@@ -468,7 +482,8 @@ class NameSecondPass:
         self.max_chars = max(500, int(max_chars or DEFAULT_MAX_CHARS))
         self.retries = max(0, int(retries))
         self.stats = {"calls": 0, "chunks_skipped": 0, "prompt_tokens": 0, "completion_tokens": 0,
-                      "reasoning_tokens": 0, "seconds": 0.0, "retries": 0}
+                      "reasoning_tokens": 0, "seconds": 0.0, "retries": 0,
+                      "thinking_fallbacks": 0, "thinking_fallbacks_ok": 0}
 
     def chunks(self, text):
         """Line-aligned chunks of at most ``max_chars`` (a longer single line is split hard)."""
@@ -493,12 +508,19 @@ class NameSecondPass:
         return bool(_ALPHA_RE.search(_PLACEHOLDER_RE.sub(" ", chunk)))
 
     def _ask(self, chunk):
+        """At most ``1 + retries`` (default 2) attempts: the first with thinking off (capped budget),
+        every retry with thinking on (full budget). A retry that still does not parse raises
+        ``bad_output`` (fail-closed). The 400 fallback inside ``complete`` adds at most one HTTP call
+        to the first attempt only, so the default worst case is 3 model calls per chunk."""
         messages = [{"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": "TEXT:\n<<<\n" + chunk + "\n>>>"}]
         max_tokens = getattr(self.client, "max_tokens", DEFAULT_MAX_TOKENS)
         for attempt in range(self.retries + 1):
             started = time.perf_counter()
-            content, usage, finish = self.client.complete(messages, max_tokens=max_tokens)
+            if attempt == 0:
+                content, usage, finish = self.client.complete(messages, max_tokens=max_tokens)
+            else:
+                content, usage, finish = self.client.complete(messages, max_tokens=max_tokens, thinking=True)
             self.stats["calls"] += 1
             self.stats["seconds"] += time.perf_counter() - started
             if isinstance(usage, dict):
@@ -507,14 +529,22 @@ class NameSecondPass:
                 details = usage.get("completion_tokens_details") or {}
                 self.stats["reasoning_tokens"] += int(details.get("reasoning_tokens") or 0)
             try:
-                return parse_answer(content)
+                result = parse_answer(content)
             except (ValueError, TypeError):
                 if attempt < self.retries:
                     self.stats["retries"] += 1
-                    if finish == "length":
-                        max_tokens *= 2
+                    self.stats["thinking_fallbacks"] += 1
+                    logger.warning("hermes-pii: name pass answer unusable with thinking off (finish=%s); "
+                                   "retrying once with thinking on", finish)
                     continue
+                if attempt > 0:
+                    logger.warning("hermes-pii: name pass thinking-on fallback also unusable (finish=%s); "
+                                   "failing closed", finish)
                 raise LocalNameModelUnavailable("bad_output") from None
+            if attempt > 0:
+                self.stats["thinking_fallbacks_ok"] += 1
+                logger.info("hermes-pii: name pass thinking-on fallback succeeded")
+            return result
         raise LocalNameModelUnavailable("bad_output")
 
     def find(self, text):

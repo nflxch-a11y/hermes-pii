@@ -55,7 +55,7 @@ def _isolated_hermes_home(tmp_path_factory, monkeypatch):
         empty = json.dumps({kind: [] for kind in names_llm.KINDS})
         monkeypatch.setattr(names_llm.LocalNameClient, "health", lambda self, timeout_s=2.0: None)
         monkeypatch.setattr(names_llm.LocalNameClient, "complete",
-                            lambda self, messages, max_tokens=None: (empty, {}, "stop"))
+                            lambda self, messages, max_tokens=None, thinking=False: (empty, {}, "stop"))
         # The loaded-model query answers with one invented loaded model, without any network access.
         monkeypatch.setattr(names_llm.LoadedModelSelector, "query",
                             lambda self, timeout_s=None: [dict(FAKE_LOADED_MODEL)])
