@@ -14,6 +14,7 @@ The endpoint must be local (loopback or ``local_hosts``); this is checked at con
 again before every request. Nothing here logs or stores input text.
 """
 import json
+import logging
 import re
 import socket
 import threading
@@ -33,6 +34,10 @@ DEFAULT_TIMEOUT_S = 120.0
 DEFAULT_MAX_CHARS = 4000
 DEFAULT_SEED = 20261212
 DEFAULT_MAX_TOKENS = 6000
+# Thinking off for the name pass: reasoning models otherwise spend ~900-1400 tokens (5-9 s) per call
+# before answering, with the same recall on the eval sets. LM Studio accepts "none"; "off" is HTTP 400.
+# A server/model that rejects the field (HTTP 400) gets ONE retry without it, remembered per model.
+REASONING_EFFORT = "none"
 DEFAULT_QUERY_TIMEOUT_S = 2.0
 # Loaded-model list reuse window. Long enough that one request with many text fields (each field may
 # make a second-pass call) does not query the server once per field; short enough that a model
@@ -52,6 +57,8 @@ PLACEHOLDER = "<PERSON>"
 KINDS = ("person", "business", "product", "place", "other")
 REASONS = frozenset(("not_local", "unreachable", "timeout", "http_error", "model_missing", "bad_output",
                      "no_model_loaded"))
+
+logger = logging.getLogger(__name__)
 
 _PLACEHOLDER_RE = re.compile(r"<[A-Z][A-Z_]*>")
 _ALPHA_RE = re.compile(r"[^\W\d_]{2,}")
@@ -275,10 +282,27 @@ class LocalNameClient:
         self.selector = selector if selector is not None else LoadedModelSelector(
             self.base_url, local_hosts, preferred=preferred_models)
         self.last_model = None
+        self._effort_rejected = set()  # model ids whose server answered HTTP 400 to reasoning_effort
 
     def _check_local(self):
         if not is_local_base_url(self.base_url, self.local_hosts):
             raise LocalNameModelUnavailable("not_local")
+
+    def _post_completion(self, model, body):
+        """POST with ``reasoning_effort``; on HTTP 400 retry ONCE without it (warning logged, model
+        remembered so later calls skip the field). Any other failure, or a second failure, raises."""
+        if model in self._effort_rejected:
+            return self._request("/chat/completions", body)
+        try:
+            return self._request("/chat/completions", dict(body, reasoning_effort=REASONING_EFFORT))
+        except LocalNameModelUnavailable as error:
+            if error.reason != "http_error" or getattr(error.__cause__, "code", None) != 400:
+                raise
+        logger.warning("hermes-pii: local name model rejected reasoning_effort=%r (HTTP 400); "
+                       "retrying once without it", REASONING_EFFORT)
+        out = self._request("/chat/completions", body)
+        self._effort_rejected.add(model)
+        return out
 
     def _request(self, path, body=None, timeout=None):
         self._check_local()  # before every call
@@ -305,7 +329,7 @@ class LocalNameClient:
                                 "json_schema": {"name": "names", "strict": True, "schema": SCHEMA}},
         }
         try:
-            out = self._request("/chat/completions", body)
+            out = self._post_completion(model, body)
             choice = out["choices"][0]
             return choice["message"].get("content") or "", out.get("usage") or {}, choice.get("finish_reason")
         except LocalNameModelUnavailable:
