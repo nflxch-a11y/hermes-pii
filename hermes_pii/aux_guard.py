@@ -396,7 +396,7 @@ class _SelfCheckClient:
 
     def __init__(self):
         self.base_url = SELF_CHECK_BASE_URL
-        self.api_key = "hermes-pii-self-check"
+        self.api_key = "self-check"
         self.received = []
         self.sentinel = object()
         self.chat = types.SimpleNamespace(completions=_SelfCheckCompletions(self))
