@@ -37,7 +37,7 @@ for seed in range(a, b + 1):
     secs = time.perf_counter() - t
     calls = finishes[before:]
     tot["samples"] += 1
-    tot["runaways_off"] += sum(1 for e, m, f, c in calls if e == "none" and f == "length")
+    tot["runaways_off"] += sum(1 for e, m, f, c in calls if e == N.REASONING_EFFORT and f == "length")
     tot["fallbacks"] += sp.stats["thinking_fallbacks"]; tot["fallbacks_ok"] += sp.stats["thinking_fallbacks_ok"]
     tot["fail_closed"] += failed
     tot["names"] += len(people); tot["names_caught"] += 0 if failed else sum(p not in out for p in people)

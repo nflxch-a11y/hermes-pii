@@ -34,10 +34,14 @@ DEFAULT_TIMEOUT_S = 120.0
 DEFAULT_MAX_CHARS = 4000
 DEFAULT_SEED = 20261212
 DEFAULT_MAX_TOKENS = 6000
-# Thinking off for the name pass: reasoning models otherwise spend ~900-1400 tokens (5-9 s) per call
-# before answering, with the same recall on the eval sets. LM Studio accepts "none"; "off" is HTTP 400.
-# A server/model that rejects the field (HTTP 400) gets ONE retry without it, remembered per model.
-REASONING_EFFORT = "none"
+# Least thinking the local server accepts for the name pass: reasoning models otherwise spend ~900-1400
+# tokens (5-9 s) per call before answering. Bionic 1.2.6 answers "none" with HTTP 400 (it turns it into
+# enable_thinking=false next to a default reasoning_effort=high and the chat template refuses that);
+# "minimal" and "low" are accepted. "off" is always HTTP 400.
+# A server/model that rejects the field (HTTP 400) gets ONE retry without it. The rejection is
+# remembered per model for EFFORT_REJECT_TTL_S, then the field is tried again (a fixed server recovers).
+REASONING_EFFORT = "minimal"
+EFFORT_REJECT_TTL_S = 600.0
 # Thinking-off answers are short (live log: p99 350, max 553 output tokens), but a repetition runaway
 # burns the whole budget (~6000 tokens, ~17 s) before failing. The thinking-off attempt is therefore
 # capped; a truncated answer cannot parse and falls back to thinking ON with the full budget.
@@ -273,7 +277,8 @@ class LocalNameClient:
 
     def __init__(self, base_url=DEFAULT_BASE_URL, model=DEFAULT_MODEL, timeout_s=DEFAULT_TIMEOUT_S,
                  local_hosts=(), seed=DEFAULT_SEED, max_tokens=DEFAULT_MAX_TOKENS, selector=None,
-                 preferred_models=None):
+                 preferred_models=None, clock=time.monotonic):
+        self._clock = clock
         self.base_url = str(base_url or "").rstrip("/")
         pinned = str(model or "").strip()
         self.auto = pinned.lower() in AUTO_MODEL_VALUES
@@ -286,28 +291,36 @@ class LocalNameClient:
         self.selector = selector if selector is not None else LoadedModelSelector(
             self.base_url, local_hosts, preferred=preferred_models)
         self.last_model = None
-        self._effort_rejected = set()  # model ids whose server answered HTTP 400 to reasoning_effort
+        self._effort_rejected = {}  # model id -> clock() deadline; the server answered HTTP 400 to reasoning_effort
+        self.last_effort = None  # effort the last completion was sent with (None = field omitted)
 
     def _check_local(self):
         if not is_local_base_url(self.base_url, self.local_hosts):
             raise LocalNameModelUnavailable("not_local")
 
     def _post_completion(self, model, body, full_max_tokens=None):
-        """Thinking-off POST (``reasoning_effort``); on HTTP 400 retry ONCE without it (warning logged,
-        model remembered so later calls skip the field). The no-effort retry runs with thinking on, so
-        it gets the full token budget. Any other failure, or a second failure, raises. Never loops."""
+        """Low-thinking POST (``reasoning_effort``); on HTTP 400 retry ONCE without it (warning logged,
+        model remembered for EFFORT_REJECT_TTL_S so later calls skip the field, then it is tried again).
+        The no-effort retry runs with thinking at the model default, so it gets the full token budget.
+        Any other failure, or a second failure, raises. Never loops."""
         full = int(full_max_tokens or body["max_tokens"])
-        if model in self._effort_rejected:
-            return self._request("/chat/completions", dict(body, max_tokens=full))
+        deadline = self._effort_rejected.get(model)
+        if deadline is not None:
+            if self._clock() < deadline:
+                self.last_effort = None
+                return self._request("/chat/completions", dict(body, max_tokens=full))
+            del self._effort_rejected[model]  # remembered rejection expired: try the field again
         try:
+            self.last_effort = REASONING_EFFORT
             return self._request("/chat/completions", dict(body, reasoning_effort=REASONING_EFFORT))
         except LocalNameModelUnavailable as error:
             if error.reason != "http_error" or getattr(error.__cause__, "code", None) != 400:
                 raise
         logger.warning("hermes-pii: local name model rejected reasoning_effort=%r (HTTP 400); "
                        "retrying once without it", REASONING_EFFORT)
+        self.last_effort = None
         out = self._request("/chat/completions", dict(body, max_tokens=full))
-        self._effort_rejected.add(model)
+        self._effort_rejected[model] = self._clock() + EFFORT_REJECT_TTL_S
         return out
 
     def _request(self, path, body=None, timeout=None):
@@ -326,7 +339,7 @@ class LocalNameClient:
     def complete(self, messages, max_tokens=None, thinking=False):
         """Return ``(content, usage, finish_reason)``.
 
-        ``thinking=False`` (first attempt): ``reasoning_effort="none"`` and at most
+        ``thinking=False`` (first attempt): ``reasoning_effort=REASONING_EFFORT`` and at most
         ``FIRST_ATTEMPT_MAX_TOKENS`` output tokens. ``thinking=True`` (fallback): no reasoning field
         (the model's default, thinking on) and the full ``max_tokens`` budget."""
         self._check_local()
@@ -339,14 +352,18 @@ class LocalNameClient:
             "response_format": {"type": "json_schema",
                                 "json_schema": {"name": "names", "strict": True, "schema": SCHEMA}},
         }
+        started = time.perf_counter()
         try:
             if thinking:
+                self.last_effort = None
                 out = self._request("/chat/completions", body)
             else:
                 out = self._post_completion(model, body, full_max_tokens=full)
             choice = out["choices"][0]
+            self._log_call(model, started, thinking, "ok", choice.get("finish_reason"), out.get("usage"))
             return choice["message"].get("content") or "", out.get("usage") or {}, choice.get("finish_reason")
-        except LocalNameModelUnavailable:
+        except LocalNameModelUnavailable as error:
+            self._log_call(model, started, thinking, error.reason)
             if self.auto:
                 self.selector.invalidate()  # the next request asks the server again
             raise
@@ -354,6 +371,15 @@ class LocalNameClient:
             if self.auto:
                 self.selector.invalidate()
             raise LocalNameModelUnavailable("bad_output") from error
+
+    def _log_call(self, model, started, thinking, outcome, finish=None, usage=None):
+        """One INFO line per name-model call: timing and thinking settings only, never any text."""
+        details = (usage or {}).get("completion_tokens_details") if isinstance(usage, dict) else None
+        reasoning_tokens = (details or {}).get("reasoning_tokens") if isinstance(details, dict) else None
+        logger.info("hermes-pii: name model call model=%s outcome=%s seconds=%.2f effort=%s attempt=%s "
+                    "finish=%s reasoning_tokens=%s", model, outcome, time.perf_counter() - started,
+                    self.last_effort or "default", "thinking-on" if thinking else "first", finish,
+                    reasoning_tokens)
 
     def health(self, timeout_s=2.0):
         """None when a suitable model is loaded (auto) or the pinned model is available; else a reason

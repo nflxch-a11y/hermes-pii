@@ -1,7 +1,7 @@
 """Thinking-off first attempt with a capped budget; on an unusable answer ONE retry with thinking on.
 
 Call accounting (default retries=1), per chunk:
-  attempt 1: reasoning_effort=none, max_tokens=FIRST_ATTEMPT_MAX_TOKENS
+  attempt 1: reasoning_effort=minimal, max_tokens=FIRST_ATTEMPT_MAX_TOKENS
              [+ at most one no-effort POST if the server answers HTTP 400]
   attempt 2: thinking on (no reasoning field), full max_tokens
   -> worst case 3 POSTs; if attempt 2 does not parse: bad_output (fail-closed).
@@ -72,7 +72,7 @@ def test_first_attempt_capped_and_thinking_off(sp_and_http):
     sp, fake = sp_and_http([_ok(person=["Marisol Achterberg"])])
     assert "Marisol Achterberg" not in sp.apply(TEXT)
     assert len(fake.bodies) == 1
-    assert fake.bodies[0]["reasoning_effort"] == "none"
+    assert fake.bodies[0]["reasoning_effort"] == "minimal"
     assert fake.bodies[0]["max_tokens"] == FIRST_ATTEMPT_MAX_TOKENS
     assert sp.stats["thinking_fallbacks"] == 0
 
@@ -109,7 +109,7 @@ def test_worst_case_is_three_posts_per_chunk(sp_and_http):
     with pytest.raises(LocalNameModelUnavailable):
         sp.apply(TEXT)
     assert len(fake.bodies) == 3
-    assert fake.bodies[0]["reasoning_effort"] == "none" and fake.bodies[0]["max_tokens"] == FIRST_ATTEMPT_MAX_TOKENS
+    assert fake.bodies[0]["reasoning_effort"] == "minimal" and fake.bodies[0]["max_tokens"] == FIRST_ATTEMPT_MAX_TOKENS
     # once the model rejected the field, thinking cannot be turned off: no-effort calls get the full budget
     for body in fake.bodies[1:]:
         assert "reasoning_effort" not in body and body["max_tokens"] == names_llm.DEFAULT_MAX_TOKENS
